@@ -145,7 +145,64 @@ def main() -> int:
               and bool(miss["pairs_missing"][0]["reason"]),
               str(miss["pairs_missing"]))
 
-        # 7. 错误输入
+        # 7. 复烧：混填新片/复烧片、片号/次数/上次片号、只扣新片
+        client.post("/api/glazes", json={"glazes": [
+            {"code": "H1", "name": "雨过", "remaining": 3},
+            {"code": "H2", "name": "天青", "remaining": 3},
+        ]})
+        r = client.post("/api/reports", json={
+            "kiln_no": "R1",
+            "pieces": [
+                {"piece_no": "R-1", "glaze_code": "H1", "zone": "A", "intact": True},
+                {"piece_no": "R-2", "glaze_code": "H2", "zone": "A", "intact": False},
+            ],
+        })
+        first = r.json()
+        check("复烧前置：新片入账且破片也扣余量",
+              r.status_code == 200
+              and {d["glaze_code"]: d["remaining_now"] for d in first["deductions"]}
+              == {"H1": 2, "H2": 2},
+              str({d["glaze_code"]: d["remaining_now"] for d in first["deductions"]}))
+
+        r = client.post("/api/reports", json={
+            "kiln_no": "R2",
+            "pieces": [
+                {"piece_no": "R-3", "glaze_code": "H1", "zone": "A",
+                 "intact": True, "fire_count": 2, "prev_piece_no": "R-1"},
+                {"glaze_code": "H2", "zone": "A", "intact": True},
+            ],
+        })
+        mixed = r.json()
+        check("混填批次逐片列出片号/烧成次数/上次片号",
+              r.status_code == 200 and mixed["new_piece_count"] == 1
+              and mixed["resumed_piece_count"] == 1
+              and mixed["pieces"][0]["piece_no"] == "R-3"
+              and mixed["pieces"][0]["fire_count"] == 2
+              and mixed["pieces"][0]["prev_piece_no"] == "R-1",
+              str([(p["piece_no"], p["fire_count"], p["prev_piece_no"])
+                    for p in mixed["pieces"]]))
+        check("复烧片只记实况：只扣新片 H2",
+              {d["glaze_code"]: d["deducted"] for d in mixed["deductions"]}
+              == {"H2": 1},
+              str(mixed["deductions"]))
+
+        r = client.post("/api/reports", json={
+            "kiln_no": "R3",
+            "pieces": [
+                {"piece_no": "R-4", "glaze_code": "H1", "zone": "A",
+                 "intact": True, "fire_count": 2, "prev_piece_no": "R-1"},
+            ],
+        })
+        check("旧片号二次接续整窑退回 400",
+              r.status_code == 400 and "已经被接续过一次" in r.json()["detail"],
+              r.text[:200])
+        check("退回的窑未落库（404）",
+              client.get("/api/reports/R3").status_code == 404)
+        check("同区不同烧成次数不算完成对照",
+              {"a": "H1", "b": "H2"} not in mixed["completed_pairs_after"],
+              str(mixed["completed_pairs_after"]))
+
+        # 8. 错误输入
         check("未知釉对引用返回 400",
               client.post("/api/schedule", json={
                   "glazes": [{"code": "G1", "remaining": 1}],

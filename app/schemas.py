@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
 def coerce_pair(value: Any) -> list[str]:
@@ -177,9 +177,31 @@ class InventoryRequest(BaseModel):
 
 
 class ReportPieceIn(BaseModel):
+    piece_no: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        validation_alias=AliasChoices("piece_no", "pieceNo"),
+        description="本次出窑片号（全局唯一）；省略时系统自动编一个不会重号的片号",
+    )
     glaze_code: str = Field(min_length=1, max_length=64, description="实际入窑的釉色编码")
     zone: int = Field(description="实际分区：1/A/甲 为一区，2/B/乙 为二区")
-    intact: bool = Field(description="出窑后是否完好；false 表示破片（仍扣余量）")
+    intact: bool = Field(description="出窑后是否完好；false 表示破片（新片仍扣余量）")
+    fire_count: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=1_000_000,
+        validation_alias=AliasChoices("fire_count", "fireCount"),
+        description=(
+            "累计烧成次数：新片省略即 1；复烧片省略时系统按上一次 +1，"
+            "填写则必须等于上一次 +1"
+        ),
+    )
+    prev_piece_no: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        validation_alias=AliasChoices("prev_piece_no", "prevPieceNo"),
+        description="复烧时必填：该片最近一次出窑的片号（旧片号，只准接续一次）",
+    )
     slot: Optional[int] = Field(default=None, ge=1, le=99, description="区内位序（可选）")
     note: Optional[str] = Field(default=None, max_length=500)
 
@@ -188,13 +210,33 @@ class ReportPieceIn(BaseModel):
     def _normalize_zone(cls, value: Any) -> int:
         return coerce_zone(value)
 
+    @field_validator("piece_no", "prev_piece_no", mode="before")
+    @classmethod
+    def _strip_piece_no(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            raise ValueError("片号不能为空")
+        return text
+
+    @field_validator("prev_piece_no")
+    @classmethod
+    def _blank_prev_to_none(cls, value: Optional[str]) -> Optional[str]:
+        return value or None
+
 
 class ReportRequest(BaseModel):
-    """出窑实报：同一 kiln_no 重复提交只入账一次（幂等）。"""
+    """出窑实报：同一 kiln_no 重复提交只入账一次（幂等）。
+
+    可混填新片与复烧片：复烧片必须引用其最近一次出窑的旧片号（须完好，
+    釉号沿用上次），且该旧片号只能被接续一次；整批中任一复烧引用违规，
+    整窑退回（不落库、不扣余量）。
+    """
 
     kiln_no: str = Field(min_length=1, max_length=64, description="窑号，如 K1；同号只入账一次")
     plan_id: Optional[int] = Field(default=None, description="对应排窑计划 id（可选）")
     note: Optional[str] = Field(default=None, max_length=500)
     pieces: list[ReportPieceIn] = Field(
-        min_length=1, max_length=24, description="实际片子名单与完好情况"
+        min_length=1, max_length=24, description="实际片子名单与完好情况（新片与复烧片可混填）"
     )

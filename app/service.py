@@ -343,9 +343,154 @@ def _report_warnings(pieces: list[dict[str, Any]], glaze_map: dict[str, dict]) -
         if int(row["remaining"]) < 0:
             warnings.append(
                 f"釉色「{code}」台账余量为 {row['remaining']}，"
-                "实报片数（含破片）超过登记余片，已如实扣成负数"
+                "新片实报数（含破片）超过登记余片，已如实扣成负数"
             )
+
+    # 对照判定提示：混填批次内不同烧成次数即使同区也不算完成对照。
+    groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for p in pieces:
+        if p["intact"]:
+            key = (int(p["zone"]), int(p.get("fire_count") or 1))
+            groups.setdefault(key, []).append(p)
+    for (zone, fire_count), good in groups.items():
+        others = [
+            p for p in pieces
+            if p["intact"] and int(p["zone"]) == zone
+            and int(p.get("fire_count") or 1) != fire_count
+        ]
+        if others and len(good) + len(others) > 1:
+            warnings.append(
+                f"第 {zone} 区完好片混有不同烧成次数"
+                f"（{fire_count} 次与其他次数）；只有烧成次数相同的两片才算完成对照"
+            )
+            break
     return warnings
+
+
+def _report_view_piece(p: dict[str, Any], glaze_map: dict[str, dict]) -> dict[str, Any]:
+    is_resumed = p.get("prev_piece_no") not in (None, "")
+    return {
+        "piece_no": p["piece_no"],
+        "prev_piece_no": p.get("prev_piece_no"),
+        "fire_count": int(p.get("fire_count") or 1),
+        "glaze_code": p["glaze_code"],
+        "glaze_name": (glaze_map.get(p["glaze_code"]) or {}).get("name")
+        or p["glaze_code"],
+        "zone": p["zone"],
+        "zone_label": "A" if int(p["zone"]) == 1 else "B",
+        "slot": p["slot"],
+        "intact": bool(p["intact"]),
+        "is_resumed": is_resumed,
+        "is_legacy": bool(p.get("is_legacy")),
+    }
+
+
+def _auto_piece_no(conn: Any, kiln_no: str, index: int, used: set[str]) -> str:
+    base = f"{kiln_no}-P{index}"
+    candidate = base
+    suffix = 0
+    while candidate in used or db.get_piece_by_no(conn, candidate) is not None:
+        suffix += 1
+        candidate = f"{base}-{suffix}"
+    return candidate
+
+
+def _resolve_piece_batch(
+    conn: Any, kiln_no: str, pieces: list[Any]
+) -> list[dict[str, Any]]:
+    """校验混填批次的片号与复烧接续关系，并补全片号/烧成次数。
+
+    任一不合规即整窑退回（抛出 ValueError）。规则：
+    * 本次片号在整批内、以及历史库中都不得重复；省略片号时自动编号；
+    * 复烧必须引用该片**最近一次**出窑的片号，且那一片当时须完好；
+    * 釉号沿用上次（不可借复烧改釉）；
+    * 一个旧片号只准接续一次（同批重复、跨窑先后、并发抢用都退回）；
+    * 烧成次数：新片为 1；复烧为上次 +1（省略则自动推导，填写须一致）。
+    """
+    used: set[str] = set()
+    resolved: list[dict[str, Any]] = []
+
+    # 先解析片号与批内唯一，再做复烧引用校验。
+    for idx, p in enumerate(pieces, start=1):
+        piece_no = p.piece_no or _auto_piece_no(conn, kiln_no, idx, used)
+        if piece_no in used:
+            raise ValueError(
+                f"片号「{piece_no}」在同一批实报中重复，请为每片使用唯一片号"
+            )
+        used.add(piece_no)
+        if db.get_piece_by_no(conn, piece_no) is not None:
+            raise ValueError(
+                f"片号「{piece_no}」已出窑登记过；"
+                "复烧请使用新片号并通过 prev_piece_no 引用旧片号"
+            )
+        resolved.append({
+            "piece_no": piece_no,
+            "glaze_code": p.glaze_code,
+            "zone": int(p.zone),
+            "intact": bool(p.intact),
+            "slot": p.slot,
+            "fire_count": p.fire_count,
+            "prev_piece_no": p.prev_piece_no,
+        })
+
+    resumed_prev: set[str] = set()
+    for row in resolved:
+        prev_no = row["prev_piece_no"]
+        if not prev_no:
+            continue
+        if prev_no in resumed_prev:
+            raise ValueError(
+                f"旧片号「{prev_no}」在同一批内被多个复烧片引用；"
+                "一个旧片号只准接续一次，整窑退回"
+            )
+        resumed_prev.add(prev_no)
+
+    for row in resolved:
+        prev_no = row["prev_piece_no"]
+        if not prev_no:
+            if row["fire_count"] not in (None, 1):
+                raise ValueError(
+                    f"片号「{row['piece_no']}」是新片，烧成次数应为 1；"
+                    "复烧片须填写 prev_piece_no 引用旧片号"
+                )
+            row["fire_count"] = 1
+            continue
+
+        prev = db.get_piece_by_no(conn, prev_no)
+        if prev is None:
+            raise ValueError(
+                f"复烧片「{row['piece_no']}」引用的上次片号「{prev_no}」不存在"
+            )
+        # 一个旧片号只准接续一次（跨批/跨窑先占用也在此拦下）。
+        if db.get_successor(conn, prev_no) is not None:
+            raise ValueError(
+                f"旧片号「{prev_no}」已经被接续过一次，不能再次复烧；"
+                "一个旧片号只准接续一次，整窑退回"
+            )
+        last = db.get_last_firing(conn, prev_no)
+        if last is None or last["piece_no"] != prev_no:
+            latest_no = last["piece_no"] if last else prev_no
+            raise ValueError(
+                f"复烧片「{row['piece_no']}」必须填写该片最近一次出窑的片号"
+                f"「{latest_no}」，而不是较早的「{prev_no}」"
+            )
+        if not last["intact"]:
+            raise ValueError(f"上次片号「{prev_no}」出窑时为破片，不能复烧")
+        if last["glaze_code"] != row["glaze_code"]:
+            raise ValueError(
+                f"复烧片「{row['piece_no']}」的釉号必须沿用上次："
+                f"上次为「{last['glaze_code']}」，本次填写「{row['glaze_code']}」"
+            )
+        expected = int(last["fire_count"]) + 1
+        if row["fire_count"] is None:
+            row["fire_count"] = expected
+        elif row["fire_count"] != expected:
+            raise ValueError(
+                f"复烧片「{row['piece_no']}」的烧成次数应为上次的"
+                f"{int(last['fire_count'])} + 1 = {expected}，"
+                f"收到 {row['fire_count']}"
+            )
+    return resolved
 
 
 def build_report_view(conn: Any, kiln_no: str, *, replay: bool) -> dict[str, Any]:
@@ -355,27 +500,19 @@ def build_report_view(conn: Any, kiln_no: str, *, replay: bool) -> dict[str, Any
     pieces = db.get_report_pieces(conn, kiln_no)
     glaze_map = db.get_glaze_map(conn)
 
-    piece_views = [
-        {
-            "glaze_code": p["glaze_code"],
-            "glaze_name": (glaze_map.get(p["glaze_code"]) or {}).get("name")
-            or p["glaze_code"],
-            "zone": p["zone"],
-            "zone_label": "A" if int(p["zone"]) == 1 else "B",
-            "slot": p["slot"],
-            "intact": bool(p["intact"]),
-        }
-        for p in pieces
-    ]
+    piece_views = [_report_view_piece(p, glaze_map) for p in pieces]
+    new_pieces = [p for p in pieces if p.get("prev_piece_no") in (None, "")]
+    resumed_pieces = [p for p in pieces if p.get("prev_piece_no") not in (None, "")]
+
     agg: dict[str, int] = {}
-    for p in pieces:
+    for p in new_pieces:
         agg[p["glaze_code"]] = agg.get(p["glaze_code"], 0) + 1
     deductions = [
         {
             "glaze_code": code,
             "glaze_name": (glaze_map.get(code) or {}).get("name") or code,
             "pieces_reported": count,
-            "deducted": count,  # 每片（含破片）扣 1
+            "deducted": count,  # 每片新片（含破片）扣 1；复烧片不扣
             "remaining_now": int(glaze_map.get(code, {}).get("remaining", 0)),
         }
         for code, count in sorted(agg.items())
@@ -389,17 +526,39 @@ def build_report_view(conn: Any, kiln_no: str, *, replay: bool) -> dict[str, Any
         "idempotent_replay": replay,
         "booked_once": not replay,
         "piece_count": len(pieces),
+        "new_piece_count": len(new_pieces),
+        "resumed_piece_count": len(resumed_pieces),
         "intact_count": sum(1 for p in pieces if p["intact"]),
         "broken_count": sum(1 for p in pieces if not p["intact"]),
         "pieces": piece_views,
+        "resumed_pieces": [
+            _report_view_piece(p, glaze_map) for p in resumed_pieces
+        ],
         "deductions": deductions,
         "completed_pairs_after": [_pair_view(p) for p in completed],
         "warnings": _report_warnings(pieces, glaze_map),
     }
 
 
+def _friendly_sqlite_error(exc: Exception) -> Optional[ValueError]:
+    """把 SQLite 唯一约束错误转成可读的 400（并发或人工绕过校验时的兜底）。"""
+    text = str(exc)
+    if "UNIQUE constraint failed: firing_piece.piece_no" in text:
+        return ValueError("本次片号已被占用（并发提交或片号重复），整窑退回；请更换新片号")
+    if "UNIQUE constraint failed: firing_piece.prev_piece_no" in text:
+        return ValueError(
+            "旧片号已被接续过一次（并发提交或另一窑先用），整窑退回；"
+            "一个旧片号只准接续一次"
+        )
+    return None
+
+
 def book_report(raw_body: str, req: ReportRequest) -> dict[str, Any]:
-    """登记出窑实况；同一 kiln_no 首次入账，重复提交原样返回已存记录。"""
+    """登记出窑实况；同一 kiln_no 首次入账，重复提交原样返回已存记录。
+
+    新片与复烧片可混填。整批复烧引用先校验，任一违规即整窑退回
+    （抛 ValueError -> 400，事务回滚，不扣任何余量）。
+    """
     with db.BOOKING_LOCK:
         with closing(db.connect()) as conn:
             existing = db.get_report_row(conn, req.kiln_no)
@@ -407,18 +566,27 @@ def book_report(raw_body: str, req: ReportRequest) -> dict[str, Any]:
                 conn.commit()
                 return build_report_view(conn, req.kiln_no, replay=True)
 
-            piece_dicts = [p.model_dump(mode="json") for p in req.pieces]
-            db.insert_report(
-                conn,
-                kiln_no=req.kiln_no,
-                plan_id=req.plan_id,
-                note=req.note or "",
-                raw_json=raw_body,
-                pieces=piece_dicts,
-            )
-            for piece in req.pieces:
-                db.deduct_piece(conn, piece.glaze_code, req.kiln_no)
-            conn.commit()
+            resolved = _resolve_piece_batch(conn, req.kiln_no, req.pieces)
+            try:
+                db.insert_report(
+                    conn,
+                    kiln_no=req.kiln_no,
+                    plan_id=req.plan_id,
+                    note=req.note or "",
+                    raw_json=raw_body,
+                    pieces=resolved,
+                )
+                # 只有新片扣 1 片余量（破片照样扣）；复烧片只记实况。
+                for piece in resolved:
+                    if not piece["prev_piece_no"]:
+                        db.deduct_piece(conn, piece["glaze_code"], req.kiln_no)
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                friendly = _friendly_sqlite_error(exc)
+                if friendly is not None:
+                    raise friendly from exc
+                raise
             return build_report_view(conn, req.kiln_no, replay=False)
 
 

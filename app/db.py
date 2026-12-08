@@ -4,8 +4,12 @@
 --------
 * ``firing_report.kiln_no`` 为主键 => 同一窑号天然只入账一次；
   业务层在入账前再查一次并加进程锁，返回首次记录，绝不重复扣余量。
-* 每一条实报片子都写 ``firing_piece``（原样分区/完好情况），
-  并写一条 ``stock_movement``（每片 -1，破片同样扣减）。
+* 每一条实报片子都写 ``firing_piece``（原样分区/完好情况、本次片号、
+  烧成次数与上次片号），并写一条 ``stock_movement``（仅**新片**每片 -1，
+  破片同样扣减；复烧片只记实况、不扣余量）。
+* 片号 ``piece_no`` 全局唯一；``prev_piece_no`` 用部分唯一索引约束
+  “一个旧片号只准接续一次”。旧版本实报在升级时自动补一个
+  ``{kiln_no}-OLD-{id}`` 形式的旧片号，并按首次烧成（fire_count=1）处理。
 * 已报实况（含原始 JSON 报文）永久保存，后续排窑以这些数据推导
   “已完成对照”和当前余量。
 """
@@ -74,20 +78,24 @@ CREATE TABLE IF NOT EXISTS firing_report (
 );
 
 CREATE TABLE IF NOT EXISTS firing_piece (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    kiln_no      TEXT NOT NULL REFERENCES firing_report(kiln_no) ON DELETE CASCADE,
-    zone         INTEGER NOT NULL CHECK (zone IN (1, 2)),
-    slot         INTEGER,
-    glaze_code   TEXT NOT NULL,
-    intact       INTEGER NOT NULL,
-    raw_json     TEXT NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kiln_no       TEXT NOT NULL REFERENCES firing_report(kiln_no) ON DELETE CASCADE,
+    zone          INTEGER NOT NULL CHECK (zone IN (1, 2)),
+    slot          INTEGER,
+    piece_no      TEXT,                       -- 本次片号（旧版数据迁移时补）
+    fire_count    INTEGER NOT NULL DEFAULT 1, -- 烧成次数；旧实报按首次=1
+    prev_piece_no TEXT,                       -- 复烧时引用的上次片号
+    is_legacy     INTEGER NOT NULL DEFAULT 0, -- 升级前的旧实报补号标记
+    glaze_code    TEXT NOT NULL,
+    intact        INTEGER NOT NULL,
+    raw_json      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS stock_movement (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     kiln_no     TEXT NOT NULL REFERENCES firing_report(kiln_no) ON DELETE CASCADE,
     glaze_code  TEXT NOT NULL,
-    delta       INTEGER NOT NULL,             -- 入账扣减为 -1
+    delta       INTEGER NOT NULL,             -- 入账扣减为 -1（仅新片）
     created_at  TEXT NOT NULL
 );
 
@@ -96,6 +104,14 @@ CREATE INDEX IF NOT EXISTS idx_plan_piece_kiln ON plan_piece(plan_kiln_id);
 CREATE INDEX IF NOT EXISTS idx_firing_piece_kiln ON firing_piece(kiln_no);
 CREATE INDEX IF NOT EXISTS idx_stock_movement_glaze ON stock_movement(glaze_code);
 """
+
+# 旧库升级：firing_piece 的这些列若不存在则补齐。
+_PIECE_COLUMNS = (
+    ("piece_no", "TEXT"),
+    ("fire_count", "INTEGER NOT NULL DEFAULT 1"),
+    ("prev_piece_no", "TEXT"),
+    ("is_legacy", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def now_iso() -> str:
@@ -117,13 +133,66 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _migrate_piece_table(conn: sqlite3.Connection) -> None:
+    """兼容旧库：补列、为旧实报补片号，并建立片号/接续唯一索引。"""
+    existing_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(firing_piece)")
+    }
+    for column, decl in _PIECE_COLUMNS:
+        if column not in existing_cols:
+            conn.execute(f"ALTER TABLE firing_piece ADD COLUMN {column} {decl}")
+
+    rows = conn.execute(
+        "SELECT id, kiln_no, piece_no, fire_count FROM firing_piece ORDER BY id"
+    ).fetchall()
+    used_numbers = {
+        str(row["piece_no"])
+        for row in rows
+        if row["piece_no"] not in (None, "")
+    }
+    for row in rows:
+        if row["fire_count"] is None or int(row["fire_count"]) < 1:
+            conn.execute(
+                "UPDATE firing_piece SET fire_count = 1 WHERE id = ?",
+                (row["id"],),
+            )
+        if row["piece_no"] in (None, ""):
+            # 旧实报没有片号：补一个稳定、不会与用户片号冲突的合成片号。
+            candidate = f"{row['kiln_no']}-OLD-{row['id']}"
+            suffix = 0
+            while candidate in used_numbers:
+                suffix += 1
+                candidate = f"{row['kiln_no']}-OLD-{row['id']}-{suffix}"
+            used_numbers.add(candidate)
+            conn.execute(
+                "UPDATE firing_piece SET piece_no = ?, is_legacy = 1 WHERE id = ?",
+                (candidate, row["id"]),
+            )
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_firing_piece_no "
+        "ON firing_piece(piece_no)"
+    )
+    # 一个旧片号只准接续一次：prev_piece_no 非空时全局唯一。
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_firing_piece_prev "
+        "ON firing_piece(prev_piece_no) WHERE prev_piece_no IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_firing_piece_piece "
+        "ON firing_piece(piece_no)"
+    )
+
+
 def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        _migrate_piece_table(conn)
         conn.commit()
     finally:
         conn.close()
+
 
 
 # ---------------------------------------------------------------------------
@@ -341,11 +410,50 @@ def get_report_pieces(
     conn: sqlite3.Connection, kiln_no: str
 ) -> list[dict[str, Any]]:
     rows = conn.execute(
-        "SELECT id, kiln_no, zone, slot, glaze_code, intact, raw_json "
+        "SELECT id, kiln_no, zone, slot, piece_no, fire_count, prev_piece_no, "
+        "is_legacy, glaze_code, intact, raw_json "
         "FROM firing_piece WHERE kiln_no = ? ORDER BY id",
         (kiln_no,),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_piece_by_no(
+    conn: sqlite3.Connection, piece_no: str
+) -> Optional[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT id, kiln_no, zone, slot, piece_no, fire_count, prev_piece_no, "
+        "glaze_code, intact "
+        "FROM firing_piece WHERE piece_no = ?",
+        (piece_no,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def get_successor(
+    conn: sqlite3.Connection, prev_piece_no: str
+) -> Optional[dict[str, Any]]:
+    """返回引用该旧片号的接续记录（若有）。"""
+    row = conn.execute(
+        "SELECT id, kiln_no, piece_no, fire_count, prev_piece_no "
+        "FROM firing_piece WHERE prev_piece_no = ?",
+        (prev_piece_no,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def get_last_firing(
+    conn: sqlite3.Connection, piece_no: str
+) -> Optional[dict[str, Any]]:
+    """同一片号按接续链走到最近一次出窑记录（最新的一条接续）。"""
+    current = get_piece_by_no(conn, piece_no)
+    if current is None:
+        return None
+    while True:
+        nxt = get_successor(conn, current["piece_no"])
+        if nxt is None:
+            return current
+        current = get_piece_by_no(conn, nxt["piece_no"]) or nxt
 
 
 def insert_report(
@@ -368,14 +476,18 @@ def insert_report(
     for p in pieces:
         conn.execute(
             """
-            INSERT INTO firing_piece(kiln_no, zone, slot, glaze_code,
+            INSERT INTO firing_piece(kiln_no, zone, slot, piece_no, fire_count,
+                                     prev_piece_no, is_legacy, glaze_code,
                                      intact, raw_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
             """,
             (
                 kiln_no,
                 int(p["zone"]),
                 p.get("slot"),
+                p["piece_no"],
+                int(p["fire_count"]),
+                p.get("prev_piece_no"),
                 p["glaze_code"],
                 1 if p["intact"] else 0,
                 json.dumps(p.get("raw", p), ensure_ascii=False),
@@ -408,19 +520,23 @@ def list_reports(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def completed_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:
-    """从实报推导已完成对照：同窑、同区、两片均完好的釉对。"""
+    """从实报推导已完成对照：同窑、同区、烧成次数相同、两片均完好。
+
+    复烧批次里的片子与首次烧成片烧成次数不同，即使同窑同区也不算
+    完成对照；旧实报按首次烧成（fire_count=1）处理。
+    """
     rows = conn.execute(
         """
-        SELECT kiln_no, zone, glaze_code, intact
+        SELECT kiln_no, zone, fire_count, glaze_code
         FROM firing_piece
         WHERE intact = 1
-        ORDER BY kiln_no, zone, id
+        ORDER BY kiln_no, zone, fire_count, id
         """
     ).fetchall()
-    # (kiln_no, zone) -> 该组内完好釉色集合
-    groups: dict[tuple[str, int], set[str]] = {}
+    # (kiln_no, zone, fire_count) -> 该组内完好釉色集合
+    groups: dict[tuple[str, int, int], set[str]] = {}
     for r in rows:
-        key = (r["kiln_no"], int(r["zone"]))
+        key = (r["kiln_no"], int(r["zone"]), int(r["fire_count"] or 1))
         groups.setdefault(key, set()).add(r["glaze_code"])
     done: set[tuple[str, str]] = set()
     for codes in groups.values():
@@ -449,5 +565,6 @@ def reset_all(conn: sqlite3.Connection) -> dict[str, int]:
     conn.execute("DELETE FROM plan_kiln")
     conn.execute("DELETE FROM plan")
     conn.execute("DELETE FROM glaze")
+    # 片号不再由 AUTOINCREMENT 序列管理，但保留既有清理逻辑。
     conn.execute("DELETE FROM sqlite_sequence")
     return counts

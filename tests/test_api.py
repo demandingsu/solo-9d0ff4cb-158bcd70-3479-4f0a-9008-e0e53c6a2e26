@@ -65,9 +65,9 @@ def test_full_loop_report_idempotent_and_next_schedule(client):
         "kiln_no": "K1",
         "note": "第一窑",
         "pieces": [
-            {"glaze_code": "G1", "zone": "A", "slot": 1, "intact": True},
-            {"glaze_code": "G2", "zone": "A", "slot": 2, "intact": False},
-            {"glaze_code": "G3", "zone": "A", "slot": 3, "intact": True},
+            {"piece_no": "P-K1-1", "glaze_code": "G1", "zone": "A", "slot": 1, "intact": True},
+            {"piece_no": "P-K1-2", "glaze_code": "G2", "zone": "A", "slot": 2, "intact": False},
+            {"piece_no": "P-K1-3", "glaze_code": "G3", "zone": "A", "slot": 3, "intact": True},
         ],
     }
     r = client.post("/api/reports", json=report_body)
@@ -121,9 +121,9 @@ def test_full_loop_report_idempotent_and_next_schedule(client):
         "kiln_no": "K2",
         "plan_id": nxt["plan_id"],
         "pieces": [
-            {"glaze_code": "G1", "zone": 1, "intact": True},
-            {"glaze_code": "G2", "zone": 1, "intact": True},
-            {"glaze_code": "G3", "zone": 1, "intact": True},
+            {"piece_no": "P-K2-1", "glaze_code": "G1", "zone": 1, "intact": True},
+            {"piece_no": "P-K2-2", "glaze_code": "G2", "zone": 1, "intact": True},
+            {"piece_no": "P-K2-3", "glaze_code": "G3", "zone": 1, "intact": True},
         ],
     })
     assert r.status_code == 200
@@ -184,10 +184,10 @@ def test_actual_zones_govern_completion_and_warn_on_violation(client):
     r = client.post("/api/reports", json={
         "kiln_no": "K1",
         "pieces": [
-            {"glaze_code": "G1", "zone": "A", "intact": True},
-            {"glaze_code": "G2", "zone": "A", "intact": True},
-            {"glaze_code": "G3", "zone": "A", "intact": True},
-            {"glaze_code": "G4", "zone": "A", "intact": True},
+            {"piece_no": "P-K1-1", "glaze_code": "G1", "zone": "A", "intact": True},
+            {"piece_no": "P-K1-2", "glaze_code": "G2", "zone": "A", "intact": True},
+            {"piece_no": "P-K1-3", "glaze_code": "G3", "zone": "A", "intact": True},
+            {"piece_no": "P-K1-4", "glaze_code": "G4", "zone": "A", "intact": True},
         ],
     })
     assert r.status_code == 200
@@ -203,7 +203,7 @@ def test_actual_zones_govern_completion_and_warn_on_violation(client):
 def test_report_validation_and_404(client):
     r = client.post("/api/reports", json={
         "kiln_no": "KX",
-        "pieces": [{"glaze_code": "G1", "zone": "C", "intact": True}],
+        "pieces": [{"piece_no": "P-X-1", "glaze_code": "G1", "zone": "C", "intact": True}],
     })
     assert r.status_code == 422
 

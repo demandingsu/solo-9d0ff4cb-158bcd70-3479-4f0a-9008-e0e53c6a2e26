@@ -34,9 +34,9 @@ echo; echo "### 3. 出窑实报 $K1_NO：G2 破片（破片也扣余量）"
 $CURL -X POST "$BASE_URL/api/reports" -H 'Content-Type: application/json' -d "{
   \"kiln_no\": \"$K1_NO\",
   \"pieces\": [
-    {\"glaze_code\":\"G1\",\"zone\":\"A\",\"intact\":true},
-    {\"glaze_code\":\"G2\",\"zone\":\"A\",\"intact\":false},
-    {\"glaze_code\":\"G3\",\"zone\":\"A\",\"intact\":true}
+    {\"piece_no\":\"P-K1-1\",\"glaze_code\":\"G1\",\"zone\":\"A\",\"intact\":true},
+    {\"piece_no\":\"P-K1-2\",\"glaze_code\":\"G2\",\"zone\":\"A\",\"intact\":false},
+    {\"piece_no\":\"P-K1-3\",\"glaze_code\":\"G3\",\"zone\":\"A\",\"intact\":true}
   ]
 }" | pp
 
@@ -44,11 +44,11 @@ echo; echo "### 4. 同一窑号重复提交（期望幂等，余量不再扣减�
 $CURL -X POST "$BASE_URL/api/reports" -H 'Content-Type: application/json' -d "{
   \"kiln_no\": \"$K1_NO\",
   \"pieces\": [
-    {\"glaze_code\":\"G1\",\"zone\":\"A\",\"intact\":true},
-    {\"glaze_code\":\"G2\",\"zone\":\"A\",\"intact\":false},
-    {\"glaze_code\":\"G3\",\"zone\":\"A\",\"intact\":true}
+    {\"piece_no\":\"P-K1-1\",\"glaze_code\":\"G1\",\"zone\":\"A\",\"intact\":true},
+    {\"piece_no\":\"P-K1-2\",\"glaze_code\":\"G2\",\"zone\":\"A\",\"intact\":false},
+    {\"piece_no\":\"P-K1-3\",\"glaze_code\":\"G3\",\"zone\":\"A\",\"intact\":true}
   ]
-}" | "$PY" -c 'import sys,json; d=json.load(sys.stdin); print("idempotent_replay =", d["idempotent_replay"])'
+}" | "$PY" -c 'import sys,json; d=json.load(sys.stdin); print("idempotent_replay =", d["idempotent_replay"], "| new/resumed =", d["new_piece_count"], d["resumed_piece_count"])'
 
 echo; echo "### 5. 以实报为准排剩余对照（期望 K2 一窑补齐 G1-G2/G2-G3，已完成 G1-G3）"
 $CURL -X POST "$BASE_URL/api/schedule/next" -H 'Content-Type: application/json' -d '{
@@ -59,9 +59,9 @@ echo; echo "### 6. 登记 K2 全部完好"
 $CURL -X POST "$BASE_URL/api/reports" -H 'Content-Type: application/json' -d '{
   "kiln_no":"K2",
   "pieces":[
-    {"glaze_code":"G1","zone":1,"intact":true},
-    {"glaze_code":"G2","zone":1,"intact":true},
-    {"glaze_code":"G3","zone":1,"intact":true}
+    {"piece_no":"P-K2-1","glaze_code":"G1","zone":1,"intact":true},
+    {"piece_no":"P-K2-2","glaze_code":"G2","zone":1,"intact":true},
+    {"piece_no":"P-K2-3","glaze_code":"G3","zone":1,"intact":true}
   ]
 }' | "$PY" -c 'import sys,json; d=json.load(sys.stdin); print("completed_pairs_after =", d["completed_pairs_after"])'
 
